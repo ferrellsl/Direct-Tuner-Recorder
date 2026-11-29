@@ -133,32 +133,80 @@ void Backend::Refresh()
 std::string Backend::Version() const
 {
   std::lock_guard<std::mutex> lock(m_deviceMutex);
-  return m_device.firmware;
+  return m_devices.empty() ? std::string() : m_devices.front().firmware;
 }
 
 std::string Backend::Hostname() const
 {
   std::lock_guard<std::mutex> lock(m_deviceMutex);
-  return m_device.baseUrl;
+  return m_devices.empty() ? std::string() : m_devices.front().baseUrl;
 }
 
 std::string Backend::ConnectionText() const
 {
   std::lock_guard<std::mutex> lock(m_deviceMutex);
-  return m_connected ? m_device.friendlyName + " " + m_device.baseUrl : "Not connected";
+  if (!m_connected || m_devices.empty())
+    return "Not connected";
+  std::string text;
+  for (const DeviceInfo& device : m_devices)
+    text += (text.empty() ? "" : ", ") + device.friendlyName + " " + device.baseUrl;
+  return text;
 }
 
 DeviceInfo Backend::Device() const
 {
   std::lock_guard<std::mutex> lock(m_deviceMutex);
-  return m_device;
+  return m_devices.empty() ? DeviceInfo() : m_devices.front();
+}
+
+std::vector<DeviceInfo> Backend::Devices() const
+{
+  std::lock_guard<std::mutex> lock(m_deviceMutex);
+  return m_devices;
+}
+
+bool Backend::FetchLineups(std::vector<DeviceInfo>& devices, std::vector<Channel>& channels) const
+{
+  std::vector<DeviceInfo> withChannels;
+  std::vector<std::vector<Channel>> lineups;
+  for (const DeviceInfo& device : devices)
+  {
+    std::vector<Channel> lineup;
+    if (!FetchLineup(device, m_settings.hideDrm, lineup) || lineup.empty())
+    {
+      Log(LogLevel::Warning, "The tuner %s at %s has no channels. Run a channel scan on it.",
+          device.friendlyName.c_str(), device.baseUrl.c_str());
+      continue;
+    }
+    withChannels.push_back(device);
+    lineups.push_back(std::move(lineup));
+  }
+  devices = std::move(withChannels);
+  channels = MergeLineups(lineups);
+  return !channels.empty();
+}
+
+void Backend::UseDevices(const std::vector<DeviceInfo>& devices, const std::vector<Channel>& channels)
+{
+  std::vector<TunerPool::DeviceTuners> tuners;
+  for (const DeviceInfo& device : devices)
+    tuners.push_back({device.id, device.tunerCount, KnownAtsc3Tuners(device)});
+  {
+    std::lock_guard<std::mutex> lock(m_deviceMutex);
+    m_devices = devices;
+    m_channels = channels;
+  }
+  m_pool.SetDevices(std::move(tuners));
+  m_pool.SetChannels(channels);
+  if (m_scheduler)
+    m_scheduler->TunerCountChanged();
 }
 
 bool Backend::ConnectDevice()
 {
-  DeviceInfo device;
+  std::vector<DeviceInfo> devices;
   std::string error;
-  if (!FindDevice(m_settings.manualHost, device, error))
+  if (!FindDevices(m_settings.manualHost, devices, error))
   {
     Log(LogLevel::Warning, "%s", error.c_str());
     m_connected = false;
@@ -167,34 +215,40 @@ bool Backend::ConnectDevice()
   }
 
   std::vector<Channel> channels;
-  if (!FetchLineup(device, m_settings.hideDrm, channels) || channels.empty())
+  if (!FetchLineups(devices, channels))
   {
-    error = "The tuner at " + device.baseUrl + " has no channels. Run a channel scan on the tuner.";
+    error = "The tuners found have no channels. Run a channel scan on the tuner.";
     Log(LogLevel::Warning, "%s", error.c_str());
     m_connected = false;
     m_host.ConnectionChanged(false, error);
     return false;
   }
 
-  Log(LogLevel::Info, "Connected to %s %s at %s: %d tuners, %d channels", device.friendlyName.c_str(),
-      device.id.c_str(), device.baseUrl.c_str(), device.tunerCount, static_cast<int>(channels.size()));
+  for (const DeviceInfo& device : devices)
+    Log(LogLevel::Info, "Connected to %s %s at %s: %d tuners", device.friendlyName.c_str(),
+        device.id.c_str(), device.baseUrl.c_str(), device.tunerCount);
+  Log(LogLevel::Info, "%d channels from %d tuner devices", static_cast<int>(channels.size()),
+      static_cast<int>(devices.size()));
 
-  {
-    std::lock_guard<std::mutex> lock(m_deviceMutex);
-    m_device = device;
-    m_channels = std::move(channels);
-  }
-  m_pool.SetTunerCount(device.tunerCount);
-  if (m_scheduler)
-    m_scheduler->TunerCountChanged();
+  UseDevices(devices, channels);
   m_connected = true;
-  m_host.ConnectionChanged(true, device.baseUrl);
+  m_host.ConnectionChanged(true, devices.front().baseUrl);
   return true;
 }
 
 void Backend::RefreshDeviceGuide()
 {
-  const DeviceInfo device = Device();
+  // SiliconDust's guide comes with an HDHomeRun's DeviceAuth. Its channel numbers are the same
+  // ones GT Media tuners use, so it fills their guide too.
+  DeviceInfo device;
+  for (const DeviceInfo& d : Devices())
+    if (!d.auth.empty())
+    {
+      device = d;
+      break;
+    }
+  if (device.auth.empty())
+    return;   // GT Media only: the guide comes from the XMLTV file
   ChannelEvents events;
   std::map<int, std::string> icons;
   if (!FetchDeviceGuide(device, m_io.fetch, events, icons))
@@ -290,13 +344,15 @@ void Backend::Run()
       if (now >= nextLineup)
       {
         nextLineup = now + kLineupRefreshSeconds;
+        // Look again, so a tuner switched on after Kodi started joins in.
+        std::vector<DeviceInfo> devices;
+        std::string ignored;
+        if (!FindDevices(m_settings.manualHost, devices, ignored))
+          devices = Devices();
         std::vector<Channel> channels;
-        if (FetchLineup(Device(), m_settings.hideDrm, channels) && !channels.empty())
+        if (FetchLineups(devices, channels))
         {
-          {
-            std::lock_guard<std::mutex> deviceLock(m_deviceMutex);
-            m_channels = std::move(channels);
-          }
+          UseDevices(devices, channels);
           m_host.ChannelsChanged();
         }
         else if (m_pool.ActiveCount() == 0)
@@ -358,7 +414,12 @@ bool Backend::LookupChannel(int uid, Channel& out) const
 
 bool Backend::Signal(int channelUid, SignalInfo& out)
 {
-  const DeviceInfo device = Device();
+  // The device the channel is playing from.
+  DeviceInfo device = Device();
+  const std::string active = m_pool.ActiveDevice(channelUid);
+  for (const DeviceInfo& d : Devices())
+    if (d.id == active)
+      device = d;
   out.adapter = device.friendlyName;
   Channel channel;
   if (!LookupChannel(channelUid, channel))

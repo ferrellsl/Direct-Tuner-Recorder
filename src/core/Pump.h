@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -118,19 +119,36 @@ private:
   TunerUseKind m_kind;
 };
 
-// Decides who gets a tuner. Watching and recording one channel share one stream, and a recording
-// that has no tuner takes one back from live TV, never the reverse.
+// Decides who gets a tuner, across every device. Watching and recording one channel share one
+// stream; channels on one frequency of a GT Media tuner share its one tuner; and a recording that
+// has no tuner takes one back from live TV, never the reverse.
 class TunerPool
 {
 public:
   using PreemptHandler = std::function<void(const Channel&)>;
 
+  struct DeviceTuners
+  {
+    std::string id;
+    int tuners = 1;
+    int atsc3Tuners = 0; // how many can receive ATSC 3.0 at once; 0 = every tuner
+  };
+
+  // One device with this many tuners, for channels that name no device (tests, the tuner tool).
   void SetTunerCount(int count);
-  int TunerCount() const;
+  void SetDevices(std::vector<DeviceTuners> devices);
+  // Where each channel can be received; channels not given here use their own url and sources.
+  void SetChannels(const std::vector<Channel>& channels);
+  int TunerCount() const;   // across every device
   void SetPreemptHandler(PreemptHandler handler);
 
   std::unique_ptr<TunerLease> Acquire(const Channel& channel, TunerUseKind kind, TuneResult& result);
-  int ActiveCount() const;
+  int ActiveCount() const;  // tuners in use, across every device
+  // The device a channel is playing from right now, empty when it isn't.
+  std::string ActiveDevice(int channelUid) const;
+  // Whether all these channels could be received at once with every tuner free: what the
+  // scheduler asks about overlapping recordings.
+  bool CanReceiveTogether(const std::set<int>& channelUids) const;
 
 private:
   friend class TunerLease;
@@ -138,18 +156,34 @@ private:
   struct Slot
   {
     std::shared_ptr<StreamPump> pump;
+    std::string device;
+    int key = 0; // slots with the same device and key use one tuner
+    bool atsc3 = false;
     int live = 0;
     int recordings = 0;
     bool starting = false;
   };
 
+  std::vector<ChannelSource> SourcesLocked(const Channel& channel) const;
+  std::vector<ChannelSource> SourcesLocked(int channelUid) const;
+  int TunersLocked(const std::string& device) const;
+  int Atsc3TunersLocked(const std::string& device) const;
+  bool IsAtsc3Locked(const Channel& channel) const;
+  std::set<int> KeysInUseLocked(const std::string& device, bool atsc3Only = false) const;
+  // Free tuners for this channel on this device: 1000 when its frequency is already tuned there.
+  int ScoreLocked(const Channel& channel, const ChannelSource& source) const;
   void Release(const std::shared_ptr<StreamPump>& pump, TunerUseKind kind);
-  bool PreemptLive(std::unique_lock<std::mutex>& lock);
+  // Returns the device whose tuner was freed, empty when none could be.
+  std::string PreemptLive(std::unique_lock<std::mutex>& lock, const std::vector<ChannelSource>& sources,
+                          bool atsc3);
 
   mutable std::mutex m_mutex;
   std::condition_variable m_changed;
-  std::map<int, Slot> m_slots;
-  int m_tunerCount = 1;
+  std::map<int, Slot> m_slots;                               // by channel uid
+  std::vector<DeviceTuners> m_devices{{"", 1}};
+  std::map<int, std::vector<ChannelSource>> m_sources;       // by channel uid
+  std::set<int> m_atsc3;                                     // channel uids that are ATSC 3.0
+  std::map<std::string, int> m_learnedAtsc3;                 // device -> limit seen in use
   PreemptHandler m_preemptHandler;
 };
 

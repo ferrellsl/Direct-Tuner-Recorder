@@ -144,6 +144,14 @@ std::vector<Timer> BuildChildren(const Timer& rule,
 
 void MarkConflicts(std::vector<Timer>& timers, int tunerCount)
 {
+  MarkConflicts(timers, [tunerCount](const std::set<int>& channels) {
+    return static_cast<int>(channels.size()) <= tunerCount;
+  });
+}
+
+void MarkConflicts(std::vector<Timer>& timers,
+                   const std::function<bool(const std::set<int>& channelUids)>& canReceive)
+{
   std::vector<Timer*> order;
   for (Timer& timer : timers)
   {
@@ -177,7 +185,7 @@ void MarkConflicts(std::vector<Timer>& timers, int tunerCount)
       for (const Timer* other : accepted)
         if (other->WindowStart() <= point && point < other->WindowEnd())
           channels.insert(other->channelUid);
-      if (channels.count(timer->channelUid) == 0 && static_cast<int>(channels.size()) >= tunerCount)
+      if (channels.insert(timer->channelUid).second && !canReceive(channels))
         fits = false;
     }
 
@@ -525,7 +533,7 @@ void Scheduler::RebuildSeriesLocked(time_t now)
 
 void Scheduler::UpdateConflictsLocked()
 {
-  MarkConflicts(m_timers, m_pool.TunerCount());
+  MarkConflicts(m_timers, [this](const std::set<int>& channels) { return m_pool.CanReceiveTogether(channels); });
   m_dirty = true;
 }
 

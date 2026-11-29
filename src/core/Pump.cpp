@@ -71,10 +71,12 @@ TuneResult StreamPump::Connect()
   m_stream.Close();
   Log(LogLevel::Warning, "Tuner answered %d (error %d) for channel %s", status, error,
       m_channel.guideNumber.c_str());
-  if (error == 805 || status == 403)
+  if (error == 805)
     return TuneResult::AllTunersBusy;
   if (error == 807 || error == 806)
     return TuneResult::NoSignal;
+  if (status == 403 || status == 503)
+    return TuneResult::AllTunersBusy;
   if (status == 404)
     return TuneResult::ChannelNotFound;
   return TuneResult::TunerError;
@@ -255,16 +257,83 @@ TunerLease::~TunerLease()
   m_pool.Release(m_pump, m_kind);
 }
 
+namespace
+{
+
+// Channels of one device that share a tuner: the frequency when known (negative, so it never
+// equals a channel uid), else the channel itself.
+int TunerKey(int channelUid, const ChannelSource& source)
+{
+  return source.freqKhz > 0 ? -static_cast<int>(source.freqKhz) : channelUid;
+}
+
+} // namespace
+
 void TunerPool::SetTunerCount(int count)
 {
+  SetDevices({{"", std::max(count, 1)}});
+}
+
+void TunerPool::SetDevices(std::vector<DeviceTuners> devices)
+{
   std::lock_guard<std::mutex> lock(m_mutex);
-  m_tunerCount = std::max(count, 1);
+  m_devices = std::move(devices);
+  if (m_devices.empty())
+    m_devices.push_back({"", 1});
+  m_changed.notify_all();
+}
+
+void TunerPool::SetChannels(const std::vector<Channel>& channels)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_sources.clear();
+  m_atsc3.clear();
+  for (const Channel& channel : channels)
+  {
+    if (!channel.sources.empty())
+      m_sources[channel.uid] = channel.sources;
+    if (channel.atsc3)
+      m_atsc3.insert(channel.uid);
+  }
+}
+
+bool TunerPool::IsAtsc3Locked(const Channel& channel) const
+{
+  return channel.atsc3 || m_atsc3.count(channel.uid) != 0;
+}
+
+int TunerPool::Atsc3TunersLocked(const std::string& device) const
+{
+  const int tuners = TunersLocked(device);
+  int limit = tuners;
+  for (const DeviceTuners& d : m_devices)
+    if (d.id == device && d.atsc3Tuners > 0)
+      limit = std::min(limit, d.atsc3Tuners);
+  const auto learned = m_learnedAtsc3.find(device);
+  if (learned != m_learnedAtsc3.end())
+    limit = std::min(limit, learned->second);
+  return limit;
+}
+
+int TunerPool::ScoreLocked(const Channel& channel, const ChannelSource& source) const
+{
+  const std::string& device = source.deviceId.empty() ? m_devices.front().id : source.deviceId;
+  const std::set<int> keys = KeysInUseLocked(device);
+  if (keys.count(TunerKey(channel.uid, source)))
+    return 1000;
+  int free = TunersLocked(device) - static_cast<int>(keys.size());
+  if (IsAtsc3Locked(channel))
+    free = std::min(free, Atsc3TunersLocked(device) - static_cast<int>(KeysInUseLocked(device, true).size()));
+  return free;
 }
 
 int TunerPool::TunerCount() const
 {
   std::lock_guard<std::mutex> lock(m_mutex);
-  return m_tunerCount;
+  int total = 0;
+  for (const DeviceTuners& device : m_devices)
+    total += device.tuners;
+  return total;
 }
 
 void TunerPool::SetPreemptHandler(PreemptHandler handler)
@@ -273,33 +342,157 @@ void TunerPool::SetPreemptHandler(PreemptHandler handler)
   m_preemptHandler = std::move(handler);
 }
 
+std::vector<ChannelSource> TunerPool::SourcesLocked(int channelUid) const
+{
+  const auto it = m_sources.find(channelUid);
+  return it == m_sources.end() ? std::vector<ChannelSource>() : it->second;
+}
+
+std::vector<ChannelSource> TunerPool::SourcesLocked(const Channel& channel) const
+{
+  std::vector<ChannelSource> sources = SourcesLocked(channel.uid);
+  if (sources.empty())
+    sources = channel.sources;
+  if (sources.empty())
+    sources.push_back({m_devices.front().id, channel.url, 0});
+  // A source naming no device (a lineup read on its own) belongs to the first device.
+  for (ChannelSource& source : sources)
+    if (source.url.empty())
+      source.url = channel.url;
+  return sources;
+}
+
+int TunerPool::TunersLocked(const std::string& device) const
+{
+  for (const DeviceTuners& d : m_devices)
+    if (d.id == device)
+      return d.tuners;
+  // One unnamed device (SetTunerCount) takes every source.
+  return m_devices.size() == 1 && m_devices.front().id.empty() ? m_devices.front().tuners : 0;
+}
+
+std::set<int> TunerPool::KeysInUseLocked(const std::string& device, bool atsc3Only) const
+{
+  std::set<int> keys;
+  for (const auto& [uid, slot] : m_slots)
+    if (slot.device == device && (!atsc3Only || slot.atsc3))
+      keys.insert(slot.key);
+  return keys;
+}
+
 int TunerPool::ActiveCount() const
 {
   std::lock_guard<std::mutex> lock(m_mutex);
-  return static_cast<int>(m_slots.size());
+  std::set<std::pair<std::string, int>> tuners;
+  for (const auto& [uid, slot] : m_slots)
+    tuners.insert({slot.device, slot.key});
+  return static_cast<int>(tuners.size());
 }
 
-bool TunerPool::PreemptLive(std::unique_lock<std::mutex>& lock)
+std::string TunerPool::ActiveDevice(int channelUid) const
 {
-  for (auto it = m_slots.begin(); it != m_slots.end(); ++it)
-  {
-    if (it->second.recordings > 0 || it->second.starting)
-      continue;
+  std::lock_guard<std::mutex> lock(m_mutex);
+  const auto it = m_slots.find(channelUid);
+  return it == m_slots.end() ? std::string() : it->second.device;
+}
 
-    auto pump = it->second.pump;
-    const Channel channel = pump->GetChannel();
-    const PreemptHandler handler = m_preemptHandler;
-    m_slots.erase(it);
-    Log(LogLevel::Info, "Taking the tuner from live TV on %s for a recording",
-        channel.guideNumber.c_str());
-    lock.unlock();
-    pump->Stop();
-    if (handler)
-      handler(channel);
-    lock.lock();
-    return true;
+bool TunerPool::CanReceiveTogether(const std::set<int>& channelUids) const
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  std::vector<std::pair<int, std::vector<ChannelSource>>> wanted;
+  for (const int uid : channelUids)
+  {
+    std::vector<ChannelSource> sources = SourcesLocked(uid);
+    if (sources.empty())
+      sources.push_back({m_devices.front().id, "", 0});
+    wanted.push_back({uid, std::move(sources)});
   }
-  return false;
+  // Hardest first: channels with the fewest ways to receive them.
+  std::sort(wanted.begin(), wanted.end(),
+            [](const auto& a, const auto& b) { return a.second.size() < b.second.size(); });
+
+  std::map<std::string, std::set<int>> used;    // device -> keys
+  std::map<std::string, std::set<int>> used3;   // device -> keys holding ATSC 3.0
+  const std::function<bool(size_t)> place = [&](size_t index) {
+    if (index == wanted.size())
+      return true;
+    const int uid = wanted[index].first;
+    const bool atsc3 = m_atsc3.count(uid) != 0;
+    for (const ChannelSource& source : wanted[index].second)
+    {
+      const std::string& device = source.deviceId.empty() ? m_devices.front().id : source.deviceId;
+      std::set<int>& keys = used[device];
+      std::set<int>& keys3 = used3[device];
+      const int key = TunerKey(uid, source);
+      const bool shared = keys.count(key) != 0;
+      if (!shared && static_cast<int>(keys.size()) >= TunersLocked(device))
+        continue;
+      if (!shared && atsc3 && static_cast<int>(keys3.size()) >= Atsc3TunersLocked(device))
+        continue;
+      const bool added3 = atsc3 && keys3.insert(key).second;
+      if (!shared)
+        keys.insert(key);
+      if (place(index + 1))
+        return true;
+      if (!shared)
+        keys.erase(key);
+      if (added3)
+        keys3.erase(key);
+    }
+    return false;
+  };
+  return place(0);
+}
+
+// Frees a tuner that only live TV uses, on a device that can receive one of these sources. When
+// channels share a tuner (one GT Media frequency), all of them must be live TV, and all stop.
+std::string TunerPool::PreemptLive(std::unique_lock<std::mutex>& lock, const std::vector<ChannelSource>& sources,
+                                   bool atsc3)
+{
+  for (const ChannelSource& source : sources)
+  {
+    const std::string& device = source.deviceId.empty() ? m_devices.front().id : source.deviceId;
+    // An ATSC 3.0 channel on a device whose 3.0 tuners are all busy needs one of those back;
+    // stopping a 1.0 stream wouldn't free it.
+    const bool need3 = atsc3 && static_cast<int>(KeysInUseLocked(device, true).size()) >= Atsc3TunersLocked(device);
+    for (const int key : KeysInUseLocked(device, need3))
+    {
+      bool liveOnly = true;
+      for (const auto& [uid, slot] : m_slots)
+        if (slot.device == device && slot.key == key && (slot.recordings > 0 || slot.starting))
+          liveOnly = false;
+      if (!liveOnly)
+        continue;
+
+      std::vector<std::shared_ptr<StreamPump>> pumps;
+      for (auto it = m_slots.begin(); it != m_slots.end();)
+      {
+        if (it->second.device == device && it->second.key == key)
+        {
+          pumps.push_back(it->second.pump);
+          it = m_slots.erase(it);
+        }
+        else
+        {
+          ++it;
+        }
+      }
+      const PreemptHandler handler = m_preemptHandler;
+      lock.unlock();
+      for (const auto& pump : pumps)
+      {
+        const Channel channel = pump->GetChannel();
+        Log(LogLevel::Info, "Taking the tuner from live TV on %s for a recording",
+            channel.guideNumber.c_str());
+        pump->Stop();
+        if (handler)
+          handler(channel);
+      }
+      lock.lock();
+      return device;
+    }
+  }
+  return {};
 }
 
 std::unique_ptr<TunerLease> TunerPool::Acquire(const Channel& channel,
@@ -313,6 +506,12 @@ std::unique_ptr<TunerLease> TunerPool::Acquire(const Channel& channel,
     return std::make_unique<TunerLease>(*this, slot.pump, kind);
   };
 
+  std::set<size_t> tried;   // sources that refused this time
+  TuneResult last = TuneResult::AllTunersBusy;
+  // A device whose tuner was just taken from live TV can still say "busy" for a moment (an
+  // HDHomeRun frees it a little after the stream closes). Wait for it rather than take more.
+  std::string freedDevice;
+  auto freedAt = std::chrono::steady_clock::now();
   while (true)
   {
     auto existing = m_slots.find(channel.uid);
@@ -326,18 +525,57 @@ std::unique_ptr<TunerLease> TunerPool::Acquire(const Channel& channel,
       return share(existing->second);
     }
 
-    if (static_cast<int>(m_slots.size()) >= m_tunerCount)
+    // A device already tuned to the channel's frequency first (no extra tuner), then the device
+    // with the most free tuners.
+    const std::vector<ChannelSource> sources = SourcesLocked(channel);
+    int best = -1;
+    int bestScore = 0;
+    bool skippedBusy = false;   // a device that could have it has no free tuner
+    for (size_t i = 0; i < sources.size(); ++i)
     {
-      if (kind != TunerUseKind::Recording || !PreemptLive(lock))
+      if (tried.count(i))
+        continue;
+      const int score = ScoreLocked(channel, sources[i]);
+      if (score > bestScore)
       {
-        result = TuneResult::AllTunersBusy;
-        return nullptr;
+        best = static_cast<int>(i);
+        bestScore = score;
       }
-      continue;
+      else if (score <= 0)
+      {
+        skippedBusy = true;
+      }
     }
 
+    if (best < 0)
+    {
+      // Every way to receive it is busy or failed. A recording may take a tuner back from live TV.
+      const bool busy = skippedBusy || last == TuneResult::AllTunersBusy;
+      if (kind == TunerUseKind::Recording && busy)
+      {
+        freedDevice = PreemptLive(lock, sources, IsAtsc3Locked(channel));
+        if (!freedDevice.empty())
+        {
+          freedAt = std::chrono::steady_clock::now();
+          tried.clear();
+          last = TuneResult::AllTunersBusy;
+          continue;
+        }
+      }
+      result = busy ? TuneResult::AllTunersBusy : last;
+      return nullptr;
+    }
+
+    const ChannelSource source = sources[static_cast<size_t>(best)];
+    const std::string device = source.deviceId.empty() ? m_devices.front().id : source.deviceId;
+    Channel tuned = channel;
+    tuned.url = source.url;
+
     Slot& slot = m_slots[channel.uid];
-    slot.pump = std::make_shared<StreamPump>(channel);
+    slot.pump = std::make_shared<StreamPump>(tuned);
+    slot.device = device;
+    slot.key = TunerKey(channel.uid, source);
+    slot.atsc3 = IsAtsc3Locked(channel);
     slot.starting = true;
     auto pump = slot.pump;
     lock.unlock();
@@ -351,14 +589,41 @@ std::unique_ptr<TunerLease> TunerPool::Acquire(const Channel& channel,
       m_changed.notify_all();
       return share(started->second);
     }
-
     m_slots.erase(started);
     m_changed.notify_all();
 
-    // Something outside this add-on holds the tuners. Live TV may be the way to free one.
-    if (result == TuneResult::AllTunersBusy && kind == TunerUseKind::Recording && PreemptLive(lock))
+    if (result == TuneResult::AllTunersBusy && device == freedDevice &&
+        std::chrono::steady_clock::now() - freedAt < std::chrono::seconds(5))
+    {
+      lock.unlock();
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      lock.lock();
       continue;
-    return nullptr;
+    }
+
+    // An ATSC 3.0 channel refused while the device has tuners free: it has fewer 3.0 tuners than
+    // tuners, and this is how many (HDHomeRun 4K models).
+    if (result == TuneResult::AllTunersBusy && IsAtsc3Locked(channel))
+    {
+      const int in3 = static_cast<int>(KeysInUseLocked(device, true).size());
+      if (in3 > 0 && in3 < Atsc3TunersLocked(device) &&
+          static_cast<int>(KeysInUseLocked(device).size()) < TunersLocked(device))
+      {
+        m_learnedAtsc3[device] = in3;
+        Log(LogLevel::Info, "Tuner %s receives %d ATSC 3.0 channels at once", device.c_str(), in3);
+        continue;   // choose again knowing that
+      }
+    }
+
+    // Busy because of something outside this pool (another program, GTMEDIA's own player), or no
+    // signal on this device's antenna: another device may still have it.
+    if (result == TuneResult::ChannelNotFound && sources.size() == 1)
+      return nullptr;
+    if (sources.size() > 1)
+      Log(LogLevel::Info, "%s on %s: %s; trying another tuner", channel.guideNumber.c_str(),
+          device.c_str(), TuneResultText(result).c_str());
+    last = result;
+    tried.insert(static_cast<size_t>(best));
   }
 }
 

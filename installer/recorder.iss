@@ -1,7 +1,7 @@
 ; Direct Tuner Recorder installer. Build with: ISCC installer\recorder.iss
 ; Expects build\DirectTunerRecorder.exe.
 
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 
 [Setup]
 AppId={{6E1C9B54-3C1E-4C47-9B0A-2D7C2C9E1A11}

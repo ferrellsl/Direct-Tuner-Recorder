@@ -4,7 +4,7 @@
  *  See LICENSE.md for more information.
  */
 
-// Direct Tuner Recorder: records from an HDHomeRun whether or not Kodi is running, and serves
+// Direct Tuner Recorder: records from HDHomeRun and GT Media tuners whether or not Kodi is running, and serves
 // every Kodi in the house. Runs as a Windows service, or with --console in a window for testing.
 
 #include "../core/Common.h"
@@ -371,7 +371,7 @@ int Install(const std::string& account, const std::string& password)
     }
   }
 
-  wchar_t text[] = L"Records TV from an HDHomeRun tuner for Kodi's Direct Tuner PVR, even when Kodi is closed.";
+  wchar_t text[] = L"Records TV from HDHomeRun and GT Media tuners for Kodi's Direct Tuner PVR, even when Kodi is closed.";
   SERVICE_DESCRIPTIONW description{text};
   ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &description);
   SERVICE_DELAYED_AUTO_START_INFO delayed{TRUE};
@@ -424,7 +424,7 @@ void OnSignal(int)
 
 void Usage()
 {
-  std::puts("Direct Tuner Recorder records from an HDHomeRun tuner for Kodi's Direct Tuner PVR.\n"
+  std::puts("Direct Tuner Recorder records from HDHomeRun and GT Media tuners for Kodi's Direct Tuner PVR.\n"
             "\n"
             "  --console        run in this window instead of as a service (Ctrl+C stops);\n"
             "                   on Linux it always runs this way, under systemd as a service\n"

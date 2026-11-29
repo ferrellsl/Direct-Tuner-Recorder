@@ -1,11 +1,12 @@
 # Direct Tuner Recorder
 
-A background recording service for **SiliconDust HDHomeRun tuners**, used with the Kodi add-on
+A background recording service for **SiliconDust HDHomeRun** and **GTMEDIA ATSC 3.0** tuners, used with the Kodi add-on
 [Direct Tuner PVR](https://github.com/ferrellsl/Direct-Tuner-PVR). It records whether or not Kodi is
 running, and every Kodi in the house shares its timers, recordings and tuners. You don't need NextPVR or
 a SiliconDust DVR subscription.
 
-> **Only for SiliconDust HDHomeRun tuners.** It doesn't work with any other brand of tuner.
+> **HDHomeRun and GT Media tuners.** It uses every one on your network as one pool (new in 1.1.0).
+> GTMEDIA's X1 and HDTV Mate need GT Media Tuner, coming soon as a separate download.
 >
 > **Install it on one computer only.** Pick one computer that's usually on, such as a home server or
 > desktop. Every Kodi on your network uses that one recorder; don't install it on the others.
@@ -21,18 +22,24 @@ a SiliconDust DVR subscription.
 - **Shares the tuners fairly.** Live TV on every Kodi goes through the recorder, so it knows who's using
   each tuner. Two people watching the same channel share one tuner, and a recording can take a tuner back
   from live TV so a show isn't missed when every tuner is in use.
+- **Uses every tuner you have.** Several HDHomeRuns and GTMEDIA tuners work together. A channel that
+  more than one tuner receives can record from whichever is free, a GT Media tuner records several
+  channels on its frequency at once, and timers are only marked as conflicts when no tuner can take them.
+  See [More than one tuner](https://github.com/ferrellsl/Direct-Tuner-PVR#more-than-one-tuner).
 
 There's no window or web page to learn. You schedule, watch and delete in Kodi as usual, and the
 recorder does the work in the background.
 
 ## What you need
 
-- A SiliconDust HDHomeRun tuner on your network.
+- One or more tuners on your network: SiliconDust HDHomeRun (any model), and/or a GTMEDIA ATSC 3.0
+  tuner (the HDTV Converter X1, or the HDTV Mate USB stick) running GT Media Tuner.
 - One computer to run the recorder, ideally one that's usually on:
   - **Windows 10 or 11, 64-bit.** It can be asleep: the recorder wakes it to record.
   - **Linux, x86_64,** such as Ubuntu 22.04 or later or Debian 12. The Linux version is untested; see
     [Linux](#linux).
-- [Direct Tuner PVR](https://github.com/ferrellsl/Direct-Tuner-PVR) 21.2.0 or later in each Kodi. It's
+- [Direct Tuner PVR](https://github.com/ferrellsl/Direct-Tuner-PVR) 21.2.0 or later in each Kodi
+  (the add-on doesn't need 21.3.0 to use GT Media tuners through the recorder). It's
   also included in the [AC-4 build of Kodi](https://github.com/ferrellsl/kodi-ac4/releases).
 - Enough disk space for recordings. An hour of HD is about 3 to 7 GB.
 
@@ -40,7 +47,7 @@ recorder does the work in the background.
 
 On the one computer that will record. For Linux, see [Linux](#linux) instead.
 
-1. Download `DirectTunerRecorder-1.0.0-setup.exe` from the
+1. Download `DirectTunerRecorder-1.1.0-setup.exe` from the
    [Releases page](https://github.com/ferrellsl/Direct-Tuner-Recorder/releases) and run it.
 2. **Recordings folder:** choose where recordings go. The default is
    `C:\Users\Public\Videos\Kodi Recordings`. A local drive is simplest; a network share such as
@@ -64,11 +71,11 @@ and it has only been checked to start, find a tuner and load the guide. Please
 [report](#reporting-a-problem) how it works for you.
 
 **Debian, Ubuntu and related distributions** (Ubuntu 22.04 or later, Debian 12 or later): download
-`directtuner-recorder_1.0.0_amd64.deb` from the
+`directtuner-recorder_1.1.0_amd64.deb` from the
 [Releases page](https://github.com/ferrellsl/Direct-Tuner-Recorder/releases) and install it:
 
 ```
-sudo apt install ./directtuner-recorder_1.0.0_amd64.deb
+sudo apt install ./directtuner-recorder_1.1.0_amd64.deb
 ```
 
 That installs `/usr/bin/directtuner-recorder`, creates a `directtuner` system user for it to run as, and
@@ -87,7 +94,7 @@ If you choose another recordings folder, the `directtuner` user must be able to 
 example `sudo chown directtuner:directtuner /srv/tv`. A network share must be mounted by the system,
 such as in `/etc/fstab`.
 
-**Other distributions:** `directtuner-recorder-1.0.0-linux-x86_64.tar.gz` holds the same program and
+**Other distributions:** `directtuner-recorder-1.1.0-linux-x86_64.tar.gz` holds the same program and
 its systemd unit. It needs glibc 2.35 or later and libcurl. Create the user and the
 `/var/lib/directtuner-recorder` folder yourself, or edit the unit to suit.
 
@@ -133,7 +140,7 @@ the service in Services after editing the file.
 |---|---|
 | `recordingsFolder` | Where recordings are saved. |
 | `guideFile` | An optional XMLTV guide file. It's used for every channel it covers, and the tuner's guide fills in the rest. ATSC 3.0 channels numbered 100 and up also match that number minus 100. |
-| `tunerAddress` | The tuner's IP address. Only needed if it isn't found automatically, for example on another subnet. |
+| `tunerAddress` | Tuner addresses, only for ones that aren't found automatically (for example on another subnet). Separate several with commas; use `address:5004` for a GT Media tuner. Tuners found automatically are still used. |
 | `hideCopyProtected` | Hides DRM channels, which can't play. Default `true`. |
 | `port` | The port Kodi connects to. Default `8866`. If you change it, enter `address:port` in each Kodi. |
 | `allowNetwork` | `false` lets only Kodi on the same computer use the recorder. Default `true`. |
@@ -157,8 +164,8 @@ recordings, settings and timers stay where they are.
 
 ## Known limits
 
-- **SiliconDust HDHomeRun tuners only.** Other tuners aren't supported.
-- **One tuner device.** If you have more than one HDHomeRun, set `tunerAddress` to the one to use.
+- **HDHomeRun and GT Media tuners only.** Other tuners aren't supported.
+- **GT Media tuners receive ATSC 3.0 only,** and the HDTV Mate stick is untested so far.
 - **One recorder per tuner.** Two recorders using the same tuner would compete for it, like two
   separate DVRs.
 - **The Linux version is untested,** and doesn't wake or keep the computer awake. See [Linux](#linux).

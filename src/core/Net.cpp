@@ -544,8 +544,29 @@ std::vector<std::string> DiscoverDevices(int timeoutMs)
         continue;
       char text[INET_ADDRSTRLEN] = {};
       inet_ntop(AF_INET, &from.sin_addr, text, sizeof(text));
-      if (std::find(found.begin(), found.end(), text) == found.end())
-        found.push_back(text);
+      // Use the base URL the reply carries (tag 0x2A): GT Media Tuner on the X1 can't use port 80.
+      std::string host = text;
+      const int payloadEnd = std::min(count - 4, 4 + ((reply[2] << 8) | reply[3]));
+      for (int at = 4; at + 2 <= payloadEnd;)
+      {
+        const int tag = reply[at];
+        int length = reply[at + 1];
+        int value = at + 2;
+        if (length & 0x80)
+        {
+          if (at + 3 > payloadEnd)
+            break;
+          length = (length & 0x7F) | (reply[at + 2] << 7);
+          ++value;
+        }
+        if (value + length > payloadEnd)
+          break;
+        if (tag == 0x2A && length > 7)
+          host.assign(reinterpret_cast<const char*>(reply + value), static_cast<size_t>(length));
+        at = value + length;
+      }
+      if (std::find(found.begin(), found.end(), host) == found.end())
+        found.push_back(host);
     }
   }
 

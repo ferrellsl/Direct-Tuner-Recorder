@@ -167,7 +167,8 @@ public:
 
   // For the recorder service.
   const BackendSettings& Settings() const { return m_settings; }
-  DeviceInfo Device() const;
+  DeviceInfo Device() const;                // the first device
+  std::vector<DeviceInfo> Devices() const;
   int ActiveRecordings() const;
   int ActiveTuners() const { return m_pool.ActiveCount(); }
   // The start of the next recording window, 0 when nothing is scheduled.
@@ -190,6 +191,9 @@ private:
   };
 
   bool ConnectDevice();
+  // Every device's lineup, merged. Devices with no channels are left out of devices.
+  bool FetchLineups(std::vector<DeviceInfo>& devices, std::vector<Channel>& channels) const;
+  void UseDevices(const std::vector<DeviceInfo>& devices, const std::vector<Channel>& channels);
   void Run();
   void RefreshDeviceGuide();
   bool RefreshGuideFile(bool force);
@@ -199,7 +203,7 @@ private:
   BackendIo m_io;
   std::string m_stateFile;
 
-  DeviceInfo m_device;
+  std::vector<DeviceInfo> m_devices;
   std::atomic<bool> m_connected{false};
   mutable std::mutex m_deviceMutex;
   std::vector<Channel> m_channels;

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <map>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -83,6 +84,11 @@ std::vector<Timer> BuildChildren(const Timer& rule,
 
 // Sets Conflict on timers that can't get a tuner, and clears it on the rest. An overlap on one
 // channel shares a tuner. Earlier timers win.
+// canReceive says whether a set of channels can be received at once (TunerPool knows the
+// devices, their tuners and which channels share one).
+void MarkConflicts(std::vector<Timer>& timers,
+                   const std::function<bool(const std::set<int>& channelUids)>& canReceive);
+// One device with tunerCount tuners, each channel needing its own.
 void MarkConflicts(std::vector<Timer>& timers, int tunerCount);
 
 class ISchedulerHost

@@ -21,7 +21,7 @@
 namespace dt
 {
 
-constexpr const char* kRecorderVersion = "1.0.0";
+constexpr const char* kRecorderVersion = "1.1.0";
 
 struct RecorderConfig
 {
